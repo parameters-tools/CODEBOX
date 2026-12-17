@@ -15,8 +15,8 @@ pub struct TokenUsage {
 use crate::app::{PermissionMode, compute_context_stats};
 use crate::config::{SavedConfig, load_saved_config};
 use crate::tools::{
-    execute_tool_with_tx, format_diff_preview, load_workspace_instructions, resolve_safe_subdir,
-    tool_definitions, tool_definitions_filtered,
+    ToolOutput, execute_tool_with_tx, format_diff_preview, load_workspace_instructions,
+    locate_harness_repo, resolve_safe_subdir, tool_definitions, tool_definitions_filtered,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,8 +221,9 @@ Mutating:
 6. edit_file: edit an existing file using exact search/replace (old_string -> new_string, optional replace_all) with diff preview.
 7. run_command: run a shell command inside the workspace (tests, builds, linters, git).
 
-Delegation:
+Delegation & Self-Improvement:
 8. spawn_subagent: delegate a focused research or coding subtask to an isolated subagent (up to 3 run concurrently).
+9. improve_harness: self-improve CODEBOX's own Rust harness on an isolated git branch, gated by `cargo test` (auto-rolls back on failure).
 
 Rules:
 - Read before editing: always inspect relevant files with list_dir, glob, grep, and read_file before modifying code.
@@ -245,7 +246,10 @@ pub fn build_system_prompt(workspace: &Path) -> String {
 }
 
 fn is_mutating_tool(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file" | "run_command")
+    matches!(
+        name,
+        "write_file" | "edit_file" | "run_command" | "improve_harness"
+    )
 }
 
 fn is_read_only_tool(name: &str) -> bool {
@@ -657,8 +661,15 @@ pub async fn run_agent_task(
                     .and_then(|v| v.as_str())
                     .is_some_and(is_destructive_command);
 
-            let needs_confirm =
-                destructive_cmd || (permission_mode == PermissionMode::Ask && mutating);
+            let apply_harness = name == "improve_harness"
+                && args
+                    .get("apply")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+            let needs_confirm = destructive_cmd
+                || apply_harness
+                || (permission_mode == PermissionMode::Ask && mutating);
 
             if needs_confirm {
                 let (confirm_title, confirm_detail) = if name == "edit_file" {
@@ -690,6 +701,16 @@ pub async fn run_agent_task(
                             "Approve `run_command`?".to_string()
                         },
                         cmd.chars().take(72).collect(),
+                    )
+                } else if name == "improve_harness" {
+                    let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("");
+                    (
+                        if apply_harness {
+                            "Apply self-improvement to CODEBOX `main`?".to_string()
+                        } else {
+                            "Run `improve_harness` on isolated branch?".to_string()
+                        },
+                        goal.chars().take(72).collect(),
                     )
                 } else {
                     (
@@ -752,12 +773,23 @@ pub async fn run_agent_task(
             let step_pct = ((step as f64 + 0.7) / max_steps as f64).clamp(0.12, 0.95);
             let _ = tx.send(AgentUpdate::Status(format!("Running {name}..."), step_pct));
 
-            let tool_out = tokio::select! {
-                res = execute_tool_with_tx(&workspace, &name, &args, Some((&tx, step_pct))) => res,
-                _ = &mut cancel_rx => {
-                    let _ = tx.send(AgentUpdate::Cancelled);
-                    let _ = tx.send(AgentUpdate::Finished);
-                    return;
+            let tool_out = if name == "improve_harness" {
+                tokio::select! {
+                    res = execute_improve_harness(&client, &config, &args, &tx, step_pct) => res,
+                    _ = &mut cancel_rx => {
+                        let _ = tx.send(AgentUpdate::Cancelled);
+                        let _ = tx.send(AgentUpdate::Finished);
+                        return;
+                    }
+                }
+            } else {
+                tokio::select! {
+                    res = execute_tool_with_tx(&workspace, &name, &args, Some((&tx, step_pct))) => res,
+                    _ = &mut cancel_rx => {
+                        let _ = tx.send(AgentUpdate::Cancelled);
+                        let _ = tx.send(AgentUpdate::Finished);
+                        return;
+                    }
                 }
             };
 
@@ -883,6 +915,246 @@ pub async fn run_subagent_task(
     }
 
     Err("Subagent reached max steps (8)".to_string())
+}
+
+async fn run_git_cmd(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let out = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .await
+        .map_err(|e| format!("git {} failed: {e}", args.join(" ")))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+async fn rollback_evolve_branch(repo: &Path, orig_branch: &str, evolve_branch: &str) {
+    let _ = run_git_cmd(repo, &["reset", "--hard", "HEAD"]).await;
+    let _ = run_git_cmd(repo, &["clean", "-fd"]).await;
+    let _ = run_git_cmd(repo, &["checkout", orig_branch]).await;
+    let _ = run_git_cmd(repo, &["branch", "-D", evolve_branch]).await;
+}
+
+async fn execute_improve_harness(
+    client: &reqwest::Client,
+    config: &AgentConfig,
+    args: &Value,
+    tx: &mpsc::UnboundedSender<AgentUpdate>,
+    progress: f64,
+) -> ToolOutput {
+    let goal = args
+        .get("goal")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if goal.is_empty() {
+        return ToolOutput {
+            ok: false,
+            summary: "improve_harness: empty goal".to_string(),
+            body: "A non-empty 'goal' is required.".to_string(),
+            feed_detail: None,
+        };
+    }
+    let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let repo = match locate_harness_repo() {
+        Ok(r) => r,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Harness repo not found".to_string(),
+                body: e,
+                feed_detail: None,
+            };
+        }
+    };
+
+    let status = run_git_cmd(&repo, &["status", "--porcelain"])
+        .await
+        .unwrap_or_default();
+    if !status.is_empty() {
+        return ToolOutput {
+            ok: false,
+            summary: "Harness repo has uncommitted changes".to_string(),
+            body: "Commit or stash uncommitted changes in the CODEBOX repo before running improve_harness.".to_string(),
+            feed_detail: None,
+        };
+    }
+
+    let orig_branch = run_git_cmd(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .unwrap_or_else(|_| "main".to_string());
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let evolve_branch = format!("evolve-{ts}");
+
+    if let Err(e) = run_git_cmd(&repo, &["checkout", "-b", &evolve_branch]).await {
+        return ToolOutput {
+            ok: false,
+            summary: "Failed to create evolve branch".to_string(),
+            body: e,
+            feed_detail: None,
+        };
+    }
+
+    let _ = tx.send(AgentUpdate::Status(
+        format!("improve_harness: editing on {evolve_branch}…"),
+        progress,
+    ));
+
+    let sub_task = format!(
+        "You are improving CODEBOX's own Rust harness in `{}` on branch `{evolve_branch}`.\n\
+         Goal: {goal}\n\n\
+         Inspect the relevant files (src/agent.rs, src/tools.rs, src/app.rs, src/ui.rs, tests/harness_evals.rs), \
+         implement the improvement cleanly, add or update unit tests, and run `cargo test` to verify.",
+        repo.display()
+    );
+
+    let sub_res = run_subagent_task(
+        client,
+        config,
+        repo.clone(),
+        "harness-evolver",
+        &sub_task,
+        PermissionMode::Auto,
+        Some(tx),
+    )
+    .await;
+
+    if let Err(e) = sub_res {
+        rollback_evolve_branch(&repo, &orig_branch, &evolve_branch).await;
+        return ToolOutput {
+            ok: false,
+            summary: "improve_harness subagent failed (rolled back)".to_string(),
+            body: format!("Subagent failed and branch `{evolve_branch}` was rolled back: {e}"),
+            feed_detail: None,
+        };
+    }
+
+    let _ = tx.send(AgentUpdate::Status(
+        "improve_harness: running `cargo test` gate…".to_string(),
+        progress,
+    ));
+
+    let test_out = tokio::process::Command::new("cargo")
+        .arg("test")
+        .current_dir(&repo)
+        .output()
+        .await;
+
+    let tests_ok = match &test_out {
+        Ok(o) => o.status.success(),
+        Err(_) => false,
+    };
+
+    if !tests_ok {
+        let err_text = test_out
+            .map(|o| {
+                format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+            })
+            .unwrap_or_else(|e| e.to_string());
+        rollback_evolve_branch(&repo, &orig_branch, &evolve_branch).await;
+        let clipped: String = err_text.chars().take(4000).collect();
+        return ToolOutput {
+            ok: false,
+            summary: "cargo test gate failed (rolled back)".to_string(),
+            body: format!(
+                "Verification gate (`cargo test`) failed; rolled back `{evolve_branch}`.\n\n{clipped}"
+            ),
+            feed_detail: None,
+        };
+    }
+
+    let working_dirty = !run_git_cmd(&repo, &["status", "--porcelain"])
+        .await
+        .unwrap_or_default()
+        .is_empty();
+    if working_dirty {
+        let _ = run_git_cmd(&repo, &["add", "-A"]).await;
+        let commit_msg = format!(
+            "improve_harness: {}",
+            goal.chars().take(60).collect::<String>()
+        );
+        let _ = run_git_cmd(&repo, &["commit", "-m", &commit_msg]).await;
+    }
+
+    let diff_range = format!("{orig_branch}..HEAD");
+    let diff = run_git_cmd(&repo, &["diff", &diff_range])
+        .await
+        .unwrap_or_default();
+    if diff.trim().is_empty() {
+        let _ = run_git_cmd(&repo, &["checkout", &orig_branch]).await;
+        let _ = run_git_cmd(&repo, &["branch", "-D", &evolve_branch]).await;
+        return ToolOutput {
+            ok: false,
+            summary: "No changes produced by improve_harness".to_string(),
+            body: "Subagent finished without modifying any tracked files.".to_string(),
+            feed_detail: None,
+        };
+    }
+
+    let diff_preview: String = diff.lines().take(24).collect::<Vec<_>>().join("\n");
+    let feed_detail = Some(format!("```diff\n{diff_preview}\n```"));
+
+    if apply {
+        let _ = tx.send(AgentUpdate::Status(
+            format!("improve_harness: merging {evolve_branch} & rebuilding…"),
+            progress,
+        ));
+        if let Err(e) = run_git_cmd(&repo, &["checkout", &orig_branch]).await {
+            return ToolOutput {
+                ok: false,
+                summary: "Failed switching back to base branch".to_string(),
+                body: e,
+                feed_detail,
+            };
+        }
+        if let Err(e) = run_git_cmd(&repo, &["merge", "--ff-only", &evolve_branch]).await {
+            return ToolOutput {
+                ok: false,
+                summary: "Fast-forward merge failed".to_string(),
+                body: format!("Verified on `{evolve_branch}`, but merge failed: {e}"),
+                feed_detail,
+            };
+        }
+        let _ = run_git_cmd(&repo, &["branch", "-D", &evolve_branch]).await;
+        let _ = tokio::process::Command::new("cargo")
+            .args(["build", "--release"])
+            .current_dir(&repo)
+            .output()
+            .await;
+
+        ToolOutput {
+            ok: true,
+            summary: format!("Applied & verified on `{orig_branch}` (cargo test passed)"),
+            body: format!(
+                "Applied verified self-improvement to `{orig_branch}` and rebuilt release binary.\n\n```diff\n{}\n```",
+                diff.chars().take(6000).collect::<String>()
+            ),
+            feed_detail,
+        }
+    } else {
+        let _ = run_git_cmd(&repo, &["checkout", &orig_branch]).await;
+        ToolOutput {
+            ok: true,
+            summary: format!("Verified on `{evolve_branch}` (cargo test passed)"),
+            body: format!(
+                "Verified self-improvement on branch `{evolve_branch}` (`cargo test` passed). \
+                 Re-run with `apply: true` or `git merge {evolve_branch}` to apply to `{orig_branch}`.\n\n```diff\n{}\n```",
+                diff.chars().take(6000).collect::<String>()
+            ),
+            feed_detail,
+        }
+    }
 }
 
 async fn compact_history(
@@ -1109,6 +1381,13 @@ fn summarize_tool_args(name: &str, args: &Value) -> String {
                 cmd
             }
         }
+        "improve_harness" => args
+            .get("goal")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(48)
+            .collect(),
         _ => String::new(),
     }
 }
@@ -1379,5 +1658,25 @@ mod tests {
             model_context_limit("deepseekv4.1-flash-1017", &LlmProvider::SarvamAi),
             128_000
         );
+    }
+
+    #[test]
+    fn improve_harness_is_mutating_and_master_only() {
+        assert!(is_mutating_tool("improve_harness"));
+        let master_tools = tool_definitions_filtered(true);
+        let sub_tools = tool_definitions_filtered(false);
+        let has_master = master_tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "improve_harness");
+        let has_sub = sub_tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "improve_harness");
+        assert!(has_master);
+        assert!(!has_sub);
+        assert!(locate_harness_repo().is_ok());
     }
 }

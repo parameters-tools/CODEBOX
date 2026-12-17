@@ -24,7 +24,9 @@
 - **Focused Coding Tools**
   - **Read-only**: `list_dir`, `read_file` (with 1-indexed `start_line`/`end_line` range), `grep`, `glob`.
   - **Mutating**: `write_file`, `edit_file` (unique exact search/replace + diff preview), `run_command` (tests, builds, linters, git).
-  - **Delegation**: `spawn_subagent` (runs up to **3 subagents in parallel** via `tokio::sync::Semaphore` + `join_all`, with an 8-step cap and depth-1 safety).
+  - **Delegation & Self-Improvement**:
+    - `spawn_subagent`: runs up to **3 subagents in parallel** via `tokio::sync::Semaphore` + `join_all`, with an 8-step cap and depth-1 safety.
+    - `improve_harness`: lets CODEBOX inspect and improve its own Rust harness on an isolated `evolve-<ts>` git branch, gated by `cargo test` (auto-rolls back on failure, and prompts `[y/N]` before applying to `main`).
 - **Workspace Instructions (`CLAUDE.md` / `AGENT.md`)**
   - Automatically loads `CLAUDE.md` and `AGENT.md` from the workspace root into the system prompt on startup, `/dir` switch, and `/compact`.
 - **Permission Modes (`Shift+Tab` or `/mode`) & Safety Gate**

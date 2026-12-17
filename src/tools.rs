@@ -321,6 +321,27 @@ pub fn tool_definitions_filtered(include_subagent: bool) -> Value {
                     }
                 }
             }));
+            arr.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "improve_harness",
+                    "description": "Self-improve CODEBOX's own Rust harness in an isolated git branch, gated by `cargo test` (unit tests + harness_evals). Rolls back automatically if tests fail.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "goal": {
+                                "type": "string",
+                                "description": "Specific improvement, bug fix, or feature to implement in CODEBOX's harness."
+                            },
+                            "apply": {
+                                "type": "boolean",
+                                "description": "If true (requires confirmation), merge the verified branch into main and rebuild release binary. Default false (verify on branch and return diff)."
+                            }
+                        },
+                        "required": ["goal"]
+                    }
+                }
+            }));
         }
     }
 
@@ -415,6 +436,31 @@ pub async fn execute_tool_with_tx(
             format!("Tool '{name}' is not supported."),
         ),
     }
+}
+
+/// Locate CODEBOX's own git repository root for self-improvement.
+pub fn locate_harness_repo() -> Result<PathBuf, String> {
+    if let Ok(env_dir) = std::env::var("CODEBOX_REPO_DIR") {
+        let p = PathBuf::from(env_dir.trim());
+        if p.join(".git").is_dir() && p.join("Cargo.toml").is_file() {
+            return Ok(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .filter(|p| p.join(".git").is_dir() && p.join("Cargo.toml").is_file())
+        {
+            return Ok(root.to_path_buf());
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if manifest_dir.join(".git").is_dir() && manifest_dir.join("Cargo.toml").is_file() {
+        return Ok(manifest_dir);
+    }
+    Err("Could not locate CODEBOX git repository root (set CODEBOX_REPO_DIR).".to_string())
 }
 
 pub fn resolve_safe_subdir(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
