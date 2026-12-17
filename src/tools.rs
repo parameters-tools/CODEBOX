@@ -959,10 +959,16 @@ async fn tool_run_command(workspace: &Path, command: &str, timeout_secs: u64) ->
             }
 
             let ok = out.status.success();
-            let preview: String = command.chars().take(36).collect();
+            let single_line = command.split_whitespace().collect::<Vec<_>>().join(" ");
+            let preview = if single_line.chars().count() > 48 {
+                let s: String = single_line.chars().take(47).collect();
+                format!("{s}…")
+            } else {
+                single_line
+            };
             ToolOutput {
                 ok,
-                summary: format!("`{preview}` (exit {code})"),
+                summary: format!("{preview} (exit {code})"),
                 body,
             }
         }

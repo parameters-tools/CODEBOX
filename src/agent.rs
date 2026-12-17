@@ -256,7 +256,7 @@ pub async fn run_agent_task(
         }
     };
 
-    let max_steps = 15usize;
+    let max_steps = 35usize;
     for step in 0..max_steps {
         let progress = ((step as f64 + 0.3) / max_steps as f64).clamp(0.08, 0.92);
         let status_msg = if step == 0 {
@@ -616,7 +616,7 @@ pub async fn run_agent_task(
     }
 
     let _ = tx.send(AgentUpdate::Error(
-        "Reached maximum agent steps (15) without finishing.".to_string(),
+        "Reached maximum agent steps (35) without finishing.".to_string(),
     ));
     let _ = tx.send(AgentUpdate::Finished);
 }
@@ -884,13 +884,21 @@ fn summarize_tool_args(name: &str, args: &Value) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
-        "run_command" => args
-            .get("command")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .chars()
-            .take(48)
-            .collect(),
+        "run_command" => {
+            let cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if cmd.chars().count() > 48 {
+                let s: String = cmd.chars().take(47).collect();
+                format!("{s}…")
+            } else {
+                cmd
+            }
+        }
         _ => String::new(),
     }
 }

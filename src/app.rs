@@ -53,6 +53,8 @@ pub struct ToolStep {
     pub detail: String,
     #[serde(default)]
     pub duration_secs: Option<f64>,
+    #[serde(skip)]
+    pub started_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -911,12 +913,14 @@ impl App {
             }
             AgentUpdate::ToolStart { name, detail } => {
                 self.is_streaming_reply = false;
-                self.step_started_at = Some(Instant::now());
+                let now = Instant::now();
+                self.step_started_at = Some(now);
                 let step = ToolStep {
                     name,
                     status: StepStatus::Running,
                     detail,
                     duration_secs: None,
+                    started_at: Some(now),
                 };
                 if let Some(last) = self
                     .feed
@@ -937,7 +941,7 @@ impl App {
             }
             AgentUpdate::ToolDone { name, ok, summary } => {
                 self.is_streaming_reply = false;
-                let elapsed = self.step_started_at.take().map(|t| t.elapsed().as_secs_f64());
+                let fallback_elapsed = self.step_started_at.take().map(|t| t.elapsed().as_secs_f64());
                 let new_status = if ok {
                     StepStatus::Success
                 } else {
@@ -956,13 +960,18 @@ impl App {
                     {
                         step.status = new_status;
                         step.detail = summary;
-                        step.duration_secs = elapsed;
+                        step.duration_secs = step
+                            .started_at
+                            .take()
+                            .map(|t| t.elapsed().as_secs_f64())
+                            .or(fallback_elapsed);
                     } else {
                         last.steps.push(ToolStep {
                             name,
                             status: new_status,
                             detail: summary,
-                            duration_secs: elapsed,
+                            duration_secs: fallback_elapsed,
+                            started_at: None,
                         });
                     }
                     self.scroll_from_bottom = 0;
