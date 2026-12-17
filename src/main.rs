@@ -1,11 +1,3 @@
-mod agent;
-mod app;
-mod commands;
-mod config;
-mod sessions;
-mod tools;
-mod ui;
-
 use std::io::{self, Stdout};
 use std::time::Duration;
 
@@ -21,9 +13,10 @@ use futures::StreamExt;
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::sync::mpsc;
 
-use crate::agent::AgentUpdate;
-use crate::app::App;
-use crate::commands::matching_commands;
+use codebox::agent::AgentUpdate;
+use codebox::app::App;
+use codebox::commands::matching_commands;
+use codebox::ui;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -286,7 +279,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
 fn handle_paste(app: &mut App, text: &str) {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     if let Some(wizard) = &mut app.setup_wizard {
-        use crate::app::SetupStep;
+        use codebox::app::SetupStep;
         let single = normalized.replace('\n', "");
         match wizard.step {
             SetupStep::EnterKey => wizard.api_key.push_str(single.trim()),
@@ -391,8 +384,8 @@ fn handle_confirm_key(app: &mut App, key: KeyEvent) {
 }
 
 fn handle_setup_key(app: &mut App, key: KeyEvent) {
-    use crate::app::SetupStep;
-    use crate::config::ALL_PRESETS;
+    use codebox::app::SetupStep;
+    use codebox::config::ALL_PRESETS;
 
     let Some(mut wizard) = app.setup_wizard.take() else {
         return;
@@ -443,7 +436,7 @@ fn handle_setup_key(app: &mut App, key: KeyEvent) {
                 wizard.model.pop();
             }
             KeyCode::Enter => {
-                if wizard.preset() == crate::config::ProviderPreset::Custom {
+                if wizard.preset() == codebox::config::ProviderPreset::Custom {
                     wizard.step = SetupStep::EnterBaseUrl;
                 } else {
                     app.apply_setup(wizard);

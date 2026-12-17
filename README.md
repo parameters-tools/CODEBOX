@@ -52,10 +52,16 @@ Run CODEBOX pointing to any project directory (or the current directory if omitt
 ./target/release/codebox /path/to/your-project
 ```
 
-Run the unit test suite:
+Run the unit test suite & offline mock-LLM harness evals:
 
 ```bash
 cargo test
+```
+
+Run the live LLM eval suite against your configured provider:
+
+```bash
+cargo run --release --bin codebox-eval
 ```
 
 ---

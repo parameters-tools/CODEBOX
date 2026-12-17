@@ -8,6 +8,10 @@ description = "CODEBOX — Claude Code-style coding agent"
 name = "codebox"
 path = "src/main.rs"
 
+[[bin]]
+name = "codebox-eval"
+path = "src/bin/eval.rs"
+
 [dependencies]
 crossterm = { version = "0.28", features = ["event-stream"] }
 ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
