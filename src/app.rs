@@ -53,6 +53,8 @@ pub struct ToolStep {
     pub detail: String,
     #[serde(default)]
     pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub feed_detail: Option<String>,
     #[serde(skip)]
     pub started_at: Option<Instant>,
 }
@@ -219,6 +221,7 @@ impl App {
             steps: Vec::new(),
         }];
 
+        let initial_ctx_limit = agent_config.context_limit();
         Self {
             input: String::new(),
             cursor: 0,
@@ -236,7 +239,7 @@ impl App {
             chat_history: Vec::new(),
             last_usage: None,
             total_usage: TokenUsage::default(),
-            cached_context_stats: compute_context_stats(&[], None),
+            cached_context_stats: compute_context_stats(&[], None, initial_ctx_limit),
             cached_files: Vec::new(),
             cached_files_at: None,
             resume_picker: None,
@@ -406,8 +409,11 @@ impl App {
     }
 
     pub fn refresh_context_stats(&mut self) {
-        self.cached_context_stats =
-            compute_context_stats(&self.chat_history, self.last_usage.as_ref());
+        self.cached_context_stats = compute_context_stats(
+            &self.chat_history,
+            self.last_usage.as_ref(),
+            self.agent_config.context_limit(),
+        );
     }
 
     pub fn invalidate_file_cache(&mut self) {
@@ -554,6 +560,7 @@ impl App {
                     );
                 } else {
                     self.agent_config.model = arg.to_string();
+                    self.refresh_context_stats();
                     self.push_feed(
                         FeedKind::Success,
                         format!("Switched model to {arg}"),
@@ -579,6 +586,7 @@ impl App {
                                 name: "update".to_string(),
                                 ok: true,
                                 summary: msg,
+                                feed_detail: None,
                             });
                         }
                         Err(err) => {
@@ -857,6 +865,7 @@ impl App {
         match save_config(&saved) {
             Ok(path) => {
                 self.agent_config = AgentConfig::from_saved(&saved);
+                self.refresh_context_stats();
                 self.push_feed(
                     FeedKind::Success,
                     format!(
@@ -920,6 +929,7 @@ impl App {
                     status: StepStatus::Running,
                     detail,
                     duration_secs: None,
+                    feed_detail: None,
                     started_at: Some(now),
                 };
                 if let Some(last) = self
@@ -939,7 +949,12 @@ impl App {
                     self.scroll_from_bottom = 0;
                 }
             }
-            AgentUpdate::ToolDone { name, ok, summary } => {
+            AgentUpdate::ToolDone {
+                name,
+                ok,
+                summary,
+                feed_detail,
+            } => {
                 self.is_streaming_reply = false;
                 let fallback_elapsed = self.step_started_at.take().map(|t| t.elapsed().as_secs_f64());
                 let new_status = if ok {
@@ -960,6 +975,7 @@ impl App {
                     {
                         step.status = new_status;
                         step.detail = summary;
+                        step.feed_detail = feed_detail;
                         step.duration_secs = step
                             .started_at
                             .take()
@@ -971,6 +987,7 @@ impl App {
                             status: new_status,
                             detail: summary,
                             duration_secs: fallback_elapsed,
+                            feed_detail,
                             started_at: None,
                         });
                     }
@@ -981,7 +998,7 @@ impl App {
                     } else {
                         FeedKind::Error
                     };
-                    self.push_feed(kind, format!("{name}: {summary}"), None);
+                    self.push_feed(kind, format!("{name}: {summary}"), feed_detail);
                 }
             }
             AgentUpdate::StreamDelta(delta) => {
@@ -1105,8 +1122,12 @@ fn estimate_json_char_len(val: &Value) -> usize {
     }
 }
 
-pub fn compute_context_stats(history: &[Value], last: Option<&TokenUsage>) -> ContextStats {
-    const CTX_LIMIT: u64 = 128_000;
+pub fn compute_context_stats(
+    history: &[Value],
+    last: Option<&TokenUsage>,
+    ctx_limit: u64,
+) -> ContextStats {
+    let ctx_limit = ctx_limit.max(1);
     const BASE_TOOLS_TOKENS: u64 = 1_400; // 8 coding tool schemas + system prompt baseline
 
     let mut user_msgs = 0usize;
@@ -1149,8 +1170,8 @@ pub fn compute_context_stats(history: &[Value], last: Option<&TokenUsage>) -> Co
         }
     }
 
-    let free_tokens = CTX_LIMIT.saturating_sub(active_tokens);
-    let pct = ((active_tokens as f64 / CTX_LIMIT as f64) * 100.0).clamp(0.0, 100.0);
+    let free_tokens = ctx_limit.saturating_sub(active_tokens);
+    let pct = ((active_tokens as f64 / ctx_limit as f64) * 100.0).clamp(0.0, 100.0);
 
     ContextStats {
         user_msgs,
@@ -1162,7 +1183,7 @@ pub fn compute_context_stats(history: &[Value], last: Option<&TokenUsage>) -> Co
         free_tokens,
         est_history_tokens,
         active_tokens,
-        ctx_limit: CTX_LIMIT,
+        ctx_limit,
         pct,
     }
 }
@@ -1302,7 +1323,7 @@ mod tests {
             completion_tokens: 300,
             total_tokens: 1500,
         };
-        let stats = compute_context_stats(&history, Some(&last));
+        let stats = compute_context_stats(&history, Some(&last), 128_000);
         assert_eq!(stats.active_tokens, 1500);
         assert_eq!(stats.user_msgs, 1);
         assert_eq!(stats.assistant_msgs, 1);

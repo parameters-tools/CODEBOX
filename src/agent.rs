@@ -12,10 +12,10 @@ pub struct TokenUsage {
     pub total_tokens: u64,
 }
 
-use crate::app::PermissionMode;
+use crate::app::{PermissionMode, compute_context_stats};
 use crate::config::{SavedConfig, load_saved_config};
 use crate::tools::{
-    execute_tool, format_diff_preview, load_workspace_instructions, resolve_safe_subdir,
+    execute_tool_with_tx, format_diff_preview, load_workspace_instructions, resolve_safe_subdir,
     tool_definitions, tool_definitions_filtered,
 };
 
@@ -45,6 +45,10 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
+    pub fn context_limit(&self) -> u64 {
+        model_context_limit(&self.model, &self.provider)
+    }
+
     pub fn from_saved(saved: &SavedConfig) -> Self {
         let provider = match saved.provider.as_str() {
             "sarvam-ai" => LlmProvider::SarvamAi,
@@ -115,6 +119,33 @@ impl AgentConfig {
     }
 }
 
+pub fn model_context_limit(model: &str, provider: &LlmProvider) -> u64 {
+    if let Ok(raw) = std::env::var("CODEBOX_CTX_LIMIT") {
+        if let Ok(val) = raw.trim().parse::<u64>() {
+            if val >= 4_096 {
+                return val;
+            }
+        }
+    }
+    let m = model.to_lowercase();
+    if m.contains("claude") {
+        return 200_000;
+    }
+    if m.contains("gemini") {
+        return 1_000_000;
+    }
+    if m.contains("gpt-4.1") || m.contains("gpt-4o") || m.contains("o1") || m.contains("o3") {
+        return 128_000;
+    }
+    if m.contains("deepseek") || m.contains("llama-3.3") || m.contains("llama-3.1") || m.contains("gemma4") {
+        return 128_000;
+    }
+    if *provider == LlmProvider::Ollama {
+        return 32_768;
+    }
+    128_000
+}
+
 pub fn list_ollama_models(_base_url: &str) -> Vec<String> {
     let Ok(out) = std::process::Command::new("ollama").arg("list").output() else {
         return Vec::new();
@@ -125,7 +156,7 @@ pub fn list_ollama_models(_base_url: &str) -> Vec<String> {
     let stdout = String::from_utf8_lossy(&out.stdout);
     stdout
         .lines()
-        .skip(1) // header: NAME ID SIZE MODIFIED
+        .skip(1)
         .filter_map(|line| line.split_whitespace().next().map(String::from))
         .filter(|name| !name.contains("embed"))
         .collect()
@@ -148,7 +179,12 @@ fn detect_ollama_model(base_url: &str) -> String {
 pub enum AgentUpdate {
     Status(String, f64),
     ToolStart { name: String, detail: String },
-    ToolDone { name: String, ok: bool, summary: String },
+    ToolDone {
+        name: String,
+        ok: bool,
+        summary: String,
+        feed_detail: Option<String>,
+    },
     Confirm {
         title: String,
         detail: String,
@@ -182,7 +218,7 @@ Read-only:
 
 Mutating:
 5. write_file: create or overwrite a file inside the workspace.
-6. edit_file: edit an existing file using exact search/replace (old_string -> new_string) with diff preview.
+6. edit_file: edit an existing file using exact search/replace (old_string -> new_string, optional replace_all) with diff preview.
 7. run_command: run a shell command inside the workspace (tests, builds, linters, git).
 
 Delegation:
@@ -211,6 +247,10 @@ fn is_mutating_tool(name: &str) -> bool {
     matches!(name, "write_file" | "edit_file" | "run_command")
 }
 
+fn is_read_only_tool(name: &str) -> bool {
+    matches!(name, "list_dir" | "read_file" | "grep" | "glob")
+}
+
 fn is_destructive_command(cmd: &str) -> bool {
     let lower = cmd.to_lowercase();
     lower.contains("rm -rf")
@@ -220,6 +260,24 @@ fn is_destructive_command(cmd: &str) -> bool {
         || lower.contains("git push -f")
         || lower.contains("mkfs")
         || lower.contains("dd if=")
+}
+
+/// Prune bulky tool outputs older than the most recent `keep_tail` messages.
+pub fn prune_stale_tool_outputs(messages: &mut [Value], keep_tail: usize) {
+    let cutoff = messages.len().saturating_sub(keep_tail);
+    for msg in messages.iter_mut().take(cutoff) {
+        if msg.get("role").and_then(|r| r.as_str()) == Some("tool") {
+            if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
+                if content.len() > 1_200 {
+                    let head: String = content.chars().take(180).collect();
+                    let lines = content.lines().count();
+                    msg["content"] = json!(format!(
+                        "[pruned earlier tool output ({lines} lines): {head}…]"
+                    ));
+                }
+            }
+        }
+    }
 }
 
 pub async fn run_agent_task(
@@ -256,9 +314,38 @@ pub async fn run_agent_task(
         }
     };
 
+    let ctx_limit = config.context_limit();
     let max_steps = 35usize;
+    let mut nudged = false;
+
     for step in 0..max_steps {
         let progress = ((step as f64 + 0.3) / max_steps as f64).clamp(0.08, 0.92);
+
+        // Keep context lean across long multi-turn tool loops
+        prune_stale_tool_outputs(&mut messages, 8);
+        let stats = compute_context_stats(&messages, None, ctx_limit);
+        if stats.pct >= 80.0 && messages.len() > 6 {
+            let _ = tx.send(AgentUpdate::Status(
+                "Auto-compacting context…".to_string(),
+                progress,
+            ));
+            if let Ok((compacted, _summary)) =
+                compact_history(&client, &config, &workspace, &messages, "").await
+            {
+                messages = compacted;
+                let _ = tx.send(AgentUpdate::HistoryUpdated(messages.clone()));
+            }
+        }
+
+        // Inject wrap-up nudge near step limit so the agent finishes cleanly
+        if !nudged && step >= max_steps.saturating_sub(3) {
+            nudged = true;
+            messages.push(json!({
+                "role": "user",
+                "content": "Note: Only 3 steps remain in this turn. Stop further exploration, run any final verification needed, and provide a concise summary of what was completed and any remaining items."
+            }));
+        }
+
         let status_msg = if step == 0 {
             "Thinking…".to_string()
         } else {
@@ -300,9 +387,12 @@ pub async fn run_agent_task(
             return;
         }
 
-        // Partition turn tool_calls: run `spawn_subagent` calls concurrently (up to 3 at a time),
-        // and run regular tools sequentially.
+        // Partition turn tool_calls:
+        // 1. `spawn_subagent` calls run concurrently (up to 3 at a time).
+        // 2. Read-only tools (`list_dir`, `read_file`, `grep`, `glob`) run concurrently.
+        // 3. Mutating tools (`write_file`, `edit_file`, `run_command`) run sequentially.
         let mut sub_batch: Vec<(usize, Value)> = Vec::new();
+        let mut ro_batch: Vec<(usize, Value)> = Vec::new();
         let mut seq_calls: Vec<(usize, Value)> = Vec::new();
         for (idx, tc) in tool_calls.into_iter().enumerate() {
             let name = tc
@@ -311,6 +401,8 @@ pub async fn run_agent_task(
                 .unwrap_or("");
             if name == "spawn_subagent" {
                 sub_batch.push((idx, tc));
+            } else if is_read_only_tool(name) {
+                ro_batch.push((idx, tc));
             } else {
                 seq_calls.push((idx, tc));
             }
@@ -372,6 +464,7 @@ pub async fn run_agent_task(
                                         name: step_name,
                                         ok: false,
                                         summary: e.clone(),
+                                        feed_detail: None,
                                     });
                                     let mut tool_msg = json!({ "role": "tool", "content": e });
                                     if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
@@ -399,18 +492,26 @@ pub async fn run_agent_task(
                         PermissionMode::Auto
                     };
 
-                    let (ok, summary, report) =
-                        match run_subagent_task(&client, &config, sub_ws, &role, &task, sub_mode)
-                            .await
-                        {
-                            Ok(rep) => (true, format!("{role} completed"), rep),
-                            Err(e) => (false, format!("{role} failed: {e}"), e),
-                        };
+                    let (ok, summary, report) = match run_subagent_task(
+                        &client,
+                        &config,
+                        sub_ws,
+                        &role,
+                        &task,
+                        sub_mode,
+                        Some(&tx),
+                    )
+                    .await
+                    {
+                        Ok(rep) => (true, format!("{role} completed"), rep),
+                        Err(e) => (false, format!("{role} failed: {e}"), e),
+                    };
 
                     let _ = tx.send(AgentUpdate::ToolDone {
                         name: step_name,
                         ok,
                         summary,
+                        feed_detail: None,
                     });
 
                     let mut tool_msg = json!({
@@ -438,6 +539,60 @@ pub async fn run_agent_task(
             indexed_results.extend(batch_res);
         }
 
+        if !ro_batch.is_empty() {
+            let ro_futs = ro_batch.into_iter().map(|(idx, tc)| {
+                let workspace = workspace.clone();
+                let tx = tx.clone();
+                let provider = config.provider.clone();
+                async move {
+                    let fn_obj = tc.get("function").unwrap_or(&Value::Null);
+                    let name = fn_obj
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let raw_args = fn_obj.get("arguments").cloned().unwrap_or(json!({}));
+                    let args = match raw_args {
+                        Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or(json!({})),
+                        other => other,
+                    };
+                    let detail = summarize_tool_args(&name, &args);
+                    let _ = tx.send(AgentUpdate::ToolStart {
+                        name: name.clone(),
+                        detail,
+                    });
+                    let tool_out = execute_tool_with_tx(&workspace, &name, &args, None).await;
+                    let _ = tx.send(AgentUpdate::ToolDone {
+                        name: name.clone(),
+                        ok: tool_out.ok,
+                        summary: tool_out.summary.clone(),
+                        feed_detail: tool_out.feed_detail.clone(),
+                    });
+                    let mut tool_msg = json!({
+                        "role": "tool",
+                        "content": tool_out.body,
+                    });
+                    if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
+                        tool_msg["tool_call_id"] = json!(id);
+                    }
+                    if provider == LlmProvider::Ollama {
+                        tool_msg["name"] = json!(name);
+                    }
+                    (idx, tool_msg)
+                }
+            });
+
+            let ro_res = tokio::select! {
+                res = join_all(ro_futs) => res,
+                _ = &mut cancel_rx => {
+                    let _ = tx.send(AgentUpdate::Cancelled);
+                    let _ = tx.send(AgentUpdate::Finished);
+                    return;
+                }
+            };
+            indexed_results.extend(ro_res);
+        }
+
         for (idx, tc) in seq_calls {
             let fn_obj = tc.get("function").unwrap_or(&Value::Null);
             let name = fn_obj
@@ -455,7 +610,6 @@ pub async fn run_agent_task(
             let detail = summarize_tool_args(&name, &args);
             let mutating = is_mutating_tool(&name);
 
-            // Enforce Plan (Read-Only) mode
             if permission_mode == PermissionMode::Plan && mutating {
                 let msg = format!(
                     "Blocked `{name}` in Plan (Read-Only) mode — press Shift+Tab to switch to Ask or Auto."
@@ -464,6 +618,7 @@ pub async fn run_agent_task(
                     name: name.clone(),
                     ok: false,
                     summary: msg.clone(),
+                    feed_detail: None,
                 });
                 let mut tool_msg = json!({
                     "role": "tool",
@@ -556,6 +711,7 @@ pub async fn run_agent_task(
                         name: name.clone(),
                         ok: false,
                         summary: msg.clone(),
+                        feed_detail: None,
                     });
                     let mut tool_msg = json!({
                         "role": "tool",
@@ -576,13 +732,11 @@ pub async fn run_agent_task(
                 name: name.clone(),
                 detail,
             });
-            let _ = tx.send(AgentUpdate::Status(
-                format!("Running {name}..."),
-                ((step as f64 + 0.7) / max_steps as f64).clamp(0.12, 0.95),
-            ));
+            let step_pct = ((step as f64 + 0.7) / max_steps as f64).clamp(0.12, 0.95);
+            let _ = tx.send(AgentUpdate::Status(format!("Running {name}..."), step_pct));
 
             let tool_out = tokio::select! {
-                res = execute_tool(&workspace, &name, &args) => res,
+                res = execute_tool_with_tx(&workspace, &name, &args, Some((&tx, step_pct))) => res,
                 _ = &mut cancel_rx => {
                     let _ = tx.send(AgentUpdate::Cancelled);
                     let _ = tx.send(AgentUpdate::Finished);
@@ -594,6 +748,7 @@ pub async fn run_agent_task(
                 name: name.clone(),
                 ok: tool_out.ok,
                 summary: tool_out.summary.clone(),
+                feed_detail: tool_out.feed_detail.clone(),
             });
 
             let mut tool_msg = json!({
@@ -629,6 +784,7 @@ pub async fn run_subagent_task(
     role: &str,
     task: &str,
     mode: PermissionMode,
+    parent_tx: Option<&mpsc::UnboundedSender<AgentUpdate>>,
 ) -> Result<String, String> {
     let sys = format!(
         "You are a focused CODEBOX subagent with role `{role}`. \
@@ -648,7 +804,13 @@ pub async fn run_subagent_task(
     let tools = tool_definitions_filtered(false);
     let (quiet_tx, _quiet_rx) = mpsc::unbounded_channel();
 
-    for _ in 0..8 {
+    for step in 0..8 {
+        if let Some(tx) = parent_tx {
+            let _ = tx.send(AgentUpdate::Status(
+                format!("subagent[{role}] thinking (step {})…", step + 1),
+                0.5,
+            ));
+        }
         let assistant_msg = call_llm(client, config, &messages, &tools, &quiet_tx).await?;
         let tool_calls = assistant_msg
             .get("tool_calls")
@@ -674,10 +836,19 @@ pub async fn run_subagent_task(
                 other => other,
             };
 
+            if let Some(tx) = parent_tx {
+                let _ = tx.send(AgentUpdate::Status(
+                    format!("subagent[{role}] running {name}…"),
+                    0.5,
+                ));
+            }
+
             let out_body = if mode == PermissionMode::Plan && is_mutating_tool(&name) {
                 format!("Blocked `{name}` in read-only subagent.")
             } else {
-                execute_tool(&workspace, &name, &args).await.body
+                execute_tool_with_tx(&workspace, &name, &args, None)
+                    .await
+                    .body
             };
 
             let mut tool_msg = json!({
@@ -697,38 +868,28 @@ pub async fn run_subagent_task(
     Err("Subagent reached max steps (8)".to_string())
 }
 
-pub async fn run_compact_task(
-    config: AgentConfig,
-    workspace: PathBuf,
-    history: Vec<Value>,
-    focus: String,
-    tx: mpsc::UnboundedSender<AgentUpdate>,
-    mut cancel_rx: oneshot::Receiver<()>,
-) {
+async fn compact_history(
+    client: &reqwest::Client,
+    config: &AgentConfig,
+    workspace: &Path,
+    history: &[Value],
+    focus: &str,
+) -> Result<(Vec<Value>, String), String> {
     let before_msgs = history.len();
-    if before_msgs <= 3 {
-        let _ = tx.send(AgentUpdate::Error(
-            "Conversation is already compact (nothing older to summarize).".to_string(),
-        ));
-        let _ = tx.send(AgentUpdate::Finished);
-        return;
-    }
-
-    let _ = tx.send(AgentUpdate::Status(
-        "Compacting conversation history…".to_string(),
-        0.5,
-    ));
-
     let mut split_at = history
         .iter()
         .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
         .unwrap_or_else(|| before_msgs.saturating_sub(2));
-    if split_at <= 1 {
-        let _ = tx.send(AgentUpdate::Error(
-            "Conversation has only one turn — nothing older to compact yet.".to_string(),
-        ));
-        let _ = tx.send(AgentUpdate::Finished);
-        return;
+    let single_turn_compact = split_at <= 1;
+    if single_turn_compact {
+        if before_msgs > 8 {
+            // Single long tool-calling turn: keep system (0), user goal (1), and recent tail.
+            split_at = before_msgs.saturating_sub(4);
+        } else {
+            return Err(
+                "Conversation has only one turn — nothing older to compact yet.".to_string(),
+            );
+        }
     }
     while split_at < before_msgs
         && history[split_at]
@@ -738,7 +899,9 @@ pub async fn run_compact_task(
     {
         split_at += 1;
     }
-    let middle = &history[1..split_at];
+
+    let middle_start = if single_turn_compact { 2 } else { 1 };
+    let middle = &history[middle_start..split_at];
     let mut transcript = String::new();
     for m in middle {
         let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("unknown");
@@ -779,6 +942,47 @@ pub async fn run_compact_task(
         json!({ "role": "user", "content": compact_prompt }),
     ];
 
+    let empty_tools = json!([]);
+    let (quiet_tx, _quiet_rx) = mpsc::unbounded_channel();
+    let msg = call_llm(client, config, &compact_messages, &empty_tools, &quiet_tx).await?;
+    let summary = extract_assistant_text(&msg);
+
+    let sys_prompt = build_system_prompt(workspace);
+    let mut new_history = vec![json!({ "role": "system", "content": sys_prompt })];
+    if middle_start == 2 {
+        new_history.push(history[1].clone());
+    }
+    new_history.push(json!({
+        "role": "assistant",
+        "content": format!("Compacted session summary:\n{summary}")
+    }));
+    new_history.extend(history[split_at..].iter().cloned());
+
+    Ok((new_history, summary))
+}
+
+pub async fn run_compact_task(
+    config: AgentConfig,
+    workspace: PathBuf,
+    history: Vec<Value>,
+    focus: String,
+    tx: mpsc::UnboundedSender<AgentUpdate>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    let before_msgs = history.len();
+    if before_msgs <= 3 {
+        let _ = tx.send(AgentUpdate::Error(
+            "Conversation is already compact (nothing older to summarize).".to_string(),
+        ));
+        let _ = tx.send(AgentUpdate::Finished);
+        return;
+    }
+
+    let _ = tx.send(AgentUpdate::Status(
+        "Compacting conversation history…".to_string(),
+        0.5,
+    ));
+
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
@@ -791,10 +995,8 @@ pub async fn run_compact_task(
         }
     };
 
-    let empty_tools = json!([]);
-    let (quiet_tx, _quiet_rx) = mpsc::unbounded_channel();
     let res = tokio::select! {
-        r = call_llm(&client, &config, &compact_messages, &empty_tools, &quiet_tx) => r,
+        r = compact_history(&client, &config, &workspace, &history, &focus) => r,
         _ = &mut cancel_rx => {
             let _ = tx.send(AgentUpdate::Cancelled);
             let _ = tx.send(AgentUpdate::Finished);
@@ -803,17 +1005,8 @@ pub async fn run_compact_task(
     };
 
     match res {
-        Ok(msg) => {
-            let summary = extract_assistant_text(&msg);
-            let sys_prompt = build_system_prompt(&workspace);
-            let mut new_history = vec![json!({ "role": "system", "content": sys_prompt })];
-            new_history.push(json!({
-                "role": "assistant",
-                "content": format!("Compacted session summary:\n{summary}")
-            }));
-            new_history.extend(history[split_at..].iter().cloned());
+        Ok((new_history, summary)) => {
             let after_msgs = new_history.len();
-
             let _ = tx.send(AgentUpdate::Compacted {
                 new_history,
                 summary,
@@ -1129,5 +1322,45 @@ async fn call_llm(
             }
             Ok(msg)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prunes_only_older_bulky_tool_outputs() {
+        let big = "x".repeat(2000);
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "tool", "content": big}),
+            json!({"role": "user", "content": "recent"}),
+            json!({"role": "tool", "content": big}),
+        ];
+        prune_stale_tool_outputs(&mut msgs, 2);
+        assert!(
+            msgs[1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[pruned earlier tool output")
+        );
+        assert_eq!(msgs[3]["content"].as_str().unwrap().len(), 2000);
+    }
+
+    #[test]
+    fn model_context_limits_are_model_aware() {
+        assert_eq!(
+            model_context_limit("gemma2:9b", &LlmProvider::Ollama),
+            32_768
+        );
+        assert_eq!(
+            model_context_limit("claude-sonnet-4", &LlmProvider::OpenAiCompat),
+            200_000
+        );
+        assert_eq!(
+            model_context_limit("deepseekv4.1-flash-1017", &LlmProvider::SarvamAi),
+            128_000
+        );
     }
 }

@@ -283,6 +283,9 @@ fn render_feed(f: &mut Frame, area: Rect, app: &App) {
                         ));
                     }
                     lines.push(Line::from(spans));
+                    if let Some(diff_md) = &step.feed_detail {
+                        render_markdown_detail(diff_md, area.width, &mut lines);
+                    }
                 }
             }
             FeedKind::Success => {
