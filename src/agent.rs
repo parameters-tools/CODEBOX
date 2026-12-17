@@ -226,9 +226,10 @@ Delegation:
 
 Rules:
 - Read before editing: always inspect relevant files with list_dir, glob, grep, and read_file before modifying code.
+- Batch independent tool calls (e.g. multiple read_file or write_file calls) in a single turn when possible to minimize round-trips.
 - Prefer edit_file over write_file for targeted changes to existing files.
 - Strictly follow the user's request. If the user only asks to explain, review, or search, use read-only tools and do not modify files.
-- After making code changes, run relevant tests or builds with run_command to verify correctness before reporting completion.
+- After making code changes, run relevant tests or builds with run_command to verify correctness, then stop and summarize concisely once verification passes.
 - Be concise, accurate, and cite exact file paths and symbol names you observed.";
 
 pub fn build_system_prompt(workspace: &Path) -> String {
@@ -315,11 +316,17 @@ pub async fn run_agent_task(
     };
 
     let ctx_limit = config.context_limit();
-    let max_steps = 35usize;
+    let max_steps: usize = std::env::var("CODEBOX_MAX_STEPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(60)
+        .clamp(10, 150);
+    let empty_tools = json!([]);
     let mut nudged = false;
 
     for step in 0..max_steps {
         let progress = ((step as f64 + 0.3) / max_steps as f64).clamp(0.08, 0.92);
+        let is_final_step = step + 1 == max_steps;
 
         // Keep context lean across long multi-turn tool loops
         prune_stale_tool_outputs(&mut messages, 8);
@@ -338,23 +345,33 @@ pub async fn run_agent_task(
         }
 
         // Inject wrap-up nudge near step limit so the agent finishes cleanly
-        if !nudged && step >= max_steps.saturating_sub(3) {
+        if !nudged && step >= max_steps.saturating_sub(4) && !is_final_step {
             nudged = true;
             messages.push(json!({
                 "role": "user",
-                "content": "Note: Only 3 steps remain in this turn. Stop further exploration, run any final verification needed, and provide a concise summary of what was completed and any remaining items."
+                "content": "Note: Only a few steps remain in this turn. Stop further exploration, run any final verification needed, and provide a concise summary of what was completed and any remaining items."
             }));
         }
 
-        let status_msg = if step == 0 {
+        if is_final_step {
+            messages.push(json!({
+                "role": "user",
+                "content": "Final step: do not call any more tools. Provide a concise summary of what was completed, verified, and any remaining items."
+            }));
+        }
+
+        let status_msg = if is_final_step {
+            "Summarizing…".to_string()
+        } else if step == 0 {
             "Thinking…".to_string()
         } else {
             format!("Thinking (step {})…", step + 1)
         };
         let _ = tx.send(AgentUpdate::Status(status_msg, progress));
 
+        let step_tools = if is_final_step { &empty_tools } else { &tools };
         let llm_res = tokio::select! {
-            res = call_llm(&client, &config, &messages, &tools, &tx) => res,
+            res = call_llm(&client, &config, &messages, step_tools, &tx) => res,
             _ = &mut cancel_rx => {
                 let _ = tx.send(AgentUpdate::Cancelled);
                 let _ = tx.send(AgentUpdate::Finished);
@@ -770,9 +787,9 @@ pub async fn run_agent_task(
         }
     }
 
-    let _ = tx.send(AgentUpdate::Error(
-        "Reached maximum agent steps (35) without finishing.".to_string(),
-    ));
+    let _ = tx.send(AgentUpdate::Error(format!(
+        "Reached maximum agent steps ({max_steps}) without finishing."
+    )));
     let _ = tx.send(AgentUpdate::Finished);
 }
 
